@@ -10,7 +10,7 @@ import importlib, math
 # )
 # BIKE_CFG = bike_cfg_module.BIKE_CFG
 
-from bike_isaac.bike_cfg_gpt import BIKE_CFG
+from bike_isaac.bike_cfg import BIKE_CFG
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import DirectRLEnvCfg
@@ -91,7 +91,7 @@ class BikeIsaacEnvCfg(DirectRLEnvCfg):
     decimation = 1      # rendering frequency with frame
     episode_length_s = 30.0  # maximum episode length in seconds
     action_space = 1     # - spaces definition
-    observation_space = 2  # - spaces definition
+    observation_space = 4  # - spaces definition
     state_space = 0     # 保持すべき内部状態の数
 
     # simulation. recommended is 1/120
@@ -99,8 +99,8 @@ class BikeIsaacEnvCfg(DirectRLEnvCfg):
         dt=1 / 100, 
         render_interval=decimation,
         physics_material=sim_utils.RigidBodyMaterialCfg(
-        static_friction=0.8,
-        dynamic_friction=1.0,
+        static_friction=1.0,
+        dynamic_friction=0.8,
         restitution=0.0,
         ),
     )

@@ -13,7 +13,7 @@ from . import agents
 
 
 gym.register(
-    id="Template-Bike-Isaac-Direct-v0",
+    id="Template-Bike-Isaac-Direct-v0-explicit",
     entry_point=f"{__name__}.bike_isaac_env:BikeIsaacEnv",
     disable_env_checker=True,
     kwargs={

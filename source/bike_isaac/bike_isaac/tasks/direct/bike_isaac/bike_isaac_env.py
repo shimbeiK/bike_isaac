@@ -66,17 +66,20 @@ class BikeIsaacEnv(DirectRLEnv):
         light_cfg.func("/World/Light", light_cfg)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        debug_print(self, "RAW actions:", actions[:, 0])
+        # debug_print(self, "RAW actions:", actions[:, 0])
         self.actions = actions.clone()
         debug_print(self, "input action:", self.actions[:, 0])
 
     def _apply_action(self) -> None:
         target_angle = torch.full((self.num_envs, 1), math.pi / 3, device=self.device)
         actuator = self.robot.actuators["back_tire_pitch"]
-        velocity_limit = actuator.velocity_limit_sim[:, 0]
-        self.robot.set_joint_velocity_target(self.actions * velocity_limit.unsqueeze(-1), joint_ids=self._back_tire_dof_idx)
+        velocity_limit = actuator.cfg.velocity_limit
+        target_vel = self.actions * velocity_limit
+
+        self.robot.set_joint_effort_target(target_vel,joint_ids=self._back_tire_dof_idx)        
         self.robot.set_joint_position_target(target_angle, joint_ids=self._fork_dof_idx)
-        # debug_print(self, "actual output:", self.actions[:, 0])
+
+        debug_print(self, "target velocity:", target_vel)
         debug_print(self, "actual velocity:", self.robot.data.joint_vel[0, self._back_tire_dof_idx[0]])
         debug_print(self, "")
         # debug_print(self, "applied torque:", self.robot.data.applied_torque[0, self._back_tire_dof_idx[0]])
@@ -87,6 +90,7 @@ class BikeIsaacEnv(DirectRLEnv):
             (
                 self.calculated_roll.unsqueeze(dim=1),
                 self.calculated_roll_vel.unsqueeze(dim=1),
+                self.robot.data.joint_vel[:, self._back_tire_dof_idx],
                 self.actions[:, 0].unsqueeze(dim=1),
             ),
             dim=-1,
