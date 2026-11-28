@@ -1,0 +1,6 @@
+out_file: "sage_motions/bike/steer_wheel_test.txt"
+dt: 0.02
+duration: 10.0
+joints:
+  fork_yaw:        {type: sine, amp: 0.3, freq: 0.5}
+  back_tire_pitch: {type: ramp, speed: 6.28}

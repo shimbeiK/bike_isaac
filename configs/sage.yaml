@@ -1,0 +1,3 @@
+isaacsim_python: "~/isaac-sim/python.sh"
+sage_root: "~/tools/sage"
+output_dir: "sage_output"

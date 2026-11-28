@@ -3,14 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-import importlib, math
+import importlib, math, os
 
 # bike_cfg_module = importlib.import_module(
 #     "/home/shin-linux/bike_isaac/source/bike_isaac/bike_isaac/bike_cfg"
 # )
 # BIKE_CFG = bike_cfg_module.BIKE_CFG
 
-from bike_isaac.bike_cfg_gpt import BIKE_CFG
+from bike_isaac.robots.bike_gpt import BIKE_CFG
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import DirectRLEnvCfg
@@ -126,6 +126,8 @@ class BikeIsaacEnvCfg(DirectRLEnvCfg):
 
     # - action scale. now don't use torque control, so this is not used
     # action_scale = 0.0  # [N]
+
+    actuator_net_cfg_path: str = os.path.join(os.path.dirname(__file__), "config", "actuator_net_env.yaml")
 
     # - reward scales
         # reward
