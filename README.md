@@ -2,7 +2,7 @@
 
 https://zenn.dev/shimbei/articles/8aa5166500613d <br>
 
-#Template for Isaac Lab Projects velow
+# Template for Isaac Lab Projects velow
 
 ## Overview
 

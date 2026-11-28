@@ -1,0 +1,49 @@
+# Actuator net 学習用パラメータ（論文 arXiv:2611.18365 の SSL 設定を初期値に使用）
+
+data:
+  train_files:            # 学習用ログ（CSV, 50 Hz）
+    - data/train_sine.csv
+    - data/train_ramp.csv
+    - data/train_step.csv
+    - data/train_balance.csv
+    - data/train_zero.csv
+  val_files:              # 検証用ログ（学習と別の走行。ファイル単位で分ける）
+    - data/val_balance.csv
+    - data/val_manual.csv
+  columns:
+    time: t               # 時刻 [s]（等間隔 0.02 s）
+    cmd: cmd              # ジョイスティック指令 [%] (-100〜100)
+    wheel_vel:            # 車輪角速度 [rad/s]。複数列なら平均を目標値にする
+      - wheel_vel_left
+      - wheel_vel_right
+  sample_rate_hz: 50
+  check:                  # check_dataset.py 用
+    dt_tolerance: 0.002   # 時刻間隔の許容誤差 [s]
+    cmd_range: [-100.0, 100.0]
+    max_abs_wheel_vel: 20.0  # [rad/s] これを超えたら異常値として警告
+
+history:
+  length: 30              # 履歴点数
+  stride: 3               # 何点おきに取るか（30点 x 3 = 1.8 s）
+  predict_ahead: 1        # 何ステップ先を予測するか（1 = 0.02 s 先）
+
+model:
+  hidden: [32, 32, 32]
+  activation: softsign
+
+train:
+  batch_size: 256
+  lr: 1.0e-3
+  max_epochs: 500
+  early_stop_patience: 20 # 検証損失がこのエポック数改善しなければ停止
+  seed: 0
+  device: cpu
+
+eval:
+  rollout_seconds: 10.0   # 予測値を履歴に戻して回す自己回帰評価の長さ
+  max_lag_steps: 25       # 遅れ推定で探す最大ずれ（±0.5 s）
+
+output:
+  dir: models
+  torchscript_name: wheel_actnet.pt
+  stats_name: wheel_actnet_stats.yaml
