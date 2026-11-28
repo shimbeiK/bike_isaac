@@ -1,7 +1,13 @@
 """
 デモ用の合成データを作る（実機データではありません）。
-油圧駆動を真似た仮想アクチュエータ（遅れ・不感帯・飽和・1次遅れ・ヒステリシス・ノイズ）に、
-論文 Table S.1 と同じ種類の指令を入れ、actuator_net.yaml が読む形式の CSV を書き出します。
+バイク型ロボットを真似た2つの仮想アクチュエータに、論文 Table S.1 と同じ種類の指令を入れ、
+後輪用（config/rear_wheel.yaml）とステア用（config/steering.yaml）の両方が読む CSV を書き出します。
+
+  - 後輪: 指令 [%] → 角速度 [rad/s]（遅れ・不感帯・飽和・1次遅れ・静止摩擦・ノイズ）
+  - ステア: 指令角 [rad] → 実測角 [rad]（遅れ・角度制限・速度制限・1次遅れ・ギアのがた・ノイズ）
+
+CSV の列: t, rear_cmd, rear_vel, steer_cmd, steer_angle
+後輪とステアの指令は、同じ種類の信号を別々の乱数で作ります（同時に動かしたデータになる）。
 
 使い方: python generate_demo_data.py --config config/demo_data.yaml
 """
@@ -83,34 +89,57 @@ GENERATORS = {"sine": gen_sine, "ramp": gen_ramp, "step": gen_step,
 
 # ---------- 仮想アクチュエータ ----------
 
-def simulate_actuator(cmd, a, sr, rng):
-    """cmd[%] → 左右の車輪角速度 [rad/s]"""
-    d = int(round(a["delay_s"] * sr))
-    delayed = np.concatenate([np.zeros(d), cmd[:len(cmd) - d]])
+def delay(x, delay_s, sr):
+    d = int(round(delay_s * sr))
+    return np.concatenate([np.full(d, x[0] if len(x) else 0.0), x[:len(x) - d]])
 
+
+def simulate_rear(cmd, a, sr, rng):
+    """後輪: cmd[%] → 角速度 [rad/s]"""
+    delayed = delay(cmd, a["delay_s"], sr)
     db = a["deadband_pct"]
     eff = np.sign(delayed) * np.maximum(np.abs(delayed) - db, 0) / (100 - db)
-    target = np.clip(eff, -1, 1) * a["max_wheel_vel"]
+    target = np.clip(eff, -1, 1) * a["max_vel"]
 
     alpha = (1 / sr) / a["time_constant_s"]
-    h = a["hysteresis_rad_s"]
+    h = a["hysteresis"]
     vel = np.zeros(len(cmd))
     for i in range(1, len(cmd)):
         err = target[i] - vel[i - 1]
-        # 小さな誤差では動き出さない（ヒステリシス・静止摩擦の代わり）
+        # 止まっているときは、小さな差では動き出さない（静止摩擦の代わり）
         err = np.sign(err) * max(abs(err) - h, 0) if abs(vel[i - 1]) < h else err
         vel[i] = vel[i - 1] + alpha * err
-
-    left = vel + rng.normal(0, a["noise_std"], len(vel))
-    right = vel * a["right_gain"] + rng.normal(0, a["noise_std"], len(vel))
-    return left, right
+    return vel + rng.normal(0, a["noise_std"], len(vel))
 
 
-def write_csv(path, cmd, left, right, sr):
-    t = np.arange(len(cmd)) / sr
-    pd.DataFrame({"t": np.round(t, 4), "cmd": np.round(cmd, 3),
-                  "wheel_vel_left": np.round(left, 5),
-                  "wheel_vel_right": np.round(right, 5)}).to_csv(path, index=False)
+def simulate_steer(cmd, a, sr, rng):
+    """ステア: 指令角 [rad] → 実測角 [rad]"""
+    target = np.clip(delay(cmd, a["delay_s"], sr), -a["angle_limit"], a["angle_limit"])
+    alpha = (1 / sr) / a["time_constant_s"]
+    max_step = a["max_rate"] / sr
+    b = a["backlash"]
+    motor = np.zeros(len(cmd))
+    shaft = np.zeros(len(cmd))
+    for i in range(1, len(cmd)):
+        step = np.clip(alpha * (target[i] - motor[i - 1]), -max_step, max_step)
+        motor[i] = motor[i - 1] + step
+        # ギアのがた: モーターと前輪の差が backlash を超えたときだけ前輪が動く
+        s = shaft[i - 1]
+        if motor[i] - s > b:
+            s = motor[i] - b
+        elif s - motor[i] > b:
+            s = motor[i] + b
+        shaft[i] = s
+    return shaft + rng.normal(0, a["noise_std"], len(shaft))
+
+
+def write_csv(path, rear_cmd, rear_vel, steer_cmd, steer_angle, sr):
+    t = np.arange(len(rear_cmd)) / sr
+    pd.DataFrame({"t": np.round(t, 4),
+                  "rear_cmd": np.round(rear_cmd, 3),
+                  "rear_vel": np.round(rear_vel, 5),
+                  "steer_cmd": np.round(steer_cmd, 5),
+                  "steer_angle": np.round(steer_angle, 5)}).to_csv(path, index=False)
 
 
 def main():
@@ -126,11 +155,15 @@ def main():
 
     for split in ("train", "val"):
         for name, p in cfg[f"{split}_signals"].items():
-            cmd = GENERATORS[name](p, cfg, rng)
-            left, right = simulate_actuator(cmd, cfg["actuator"], sr, rng)
+            rear_cmd = GENERATORS[name](p, cfg, rng)
+            steer_cmd = GENERATORS[name](p, cfg, rng) * cfg["steer_cmd_per_pct"]
+            n = min(len(rear_cmd), len(steer_cmd))
+            rear_cmd, steer_cmd = rear_cmd[:n], steer_cmd[:n]
+            rear_vel = simulate_rear(rear_cmd, cfg["rear_actuator"], sr, rng)
+            steer_angle = simulate_steer(steer_cmd, cfg["steer_actuator"], sr, rng)
             path = os.path.join(cfg["output_dir"], f"{split}_{name}.csv")
-            write_csv(path, cmd, left, right, sr)
-            print(f"{path}: {len(cmd)} 行 ({len(cmd) / sr / 60:.1f} 分)")
+            write_csv(path, rear_cmd, rear_vel, steer_cmd, steer_angle, sr)
+            print(f"{path}: {n} 行 ({n / sr / 60:.1f} 分)")
 
 
 if __name__ == "__main__":

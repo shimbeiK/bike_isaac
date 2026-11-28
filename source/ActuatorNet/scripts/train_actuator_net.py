@@ -1,9 +1,10 @@
 """
 actuator net を学習し、1ステップ評価・自己回帰評価・TorchScript 書き出しまで行う。
-使い方: python train_actuator_net.py --config config/actuator_net.yaml
+使い方: python train_actuator_net.py --config config/rear_wheel.yaml
+        python train_actuator_net.py --config config/steering.yaml
 
 rollout 対策（config の train セクション）:
-  - vel_noise_std / vel_bias_std: 学習時に「車輪速度の履歴」へノイズとずれを足す。
+  - state_noise_std / state_bias_std: 学習時に「state（後輪速度・ステア角）の履歴」へノイズとずれを足す。
     自分の予測誤差が履歴に入っても、正しい値へ戻るように学習させるため。
   - select_by: rollout にすると、検証データの rollout 誤差が最小のモデルを採用する。
 """
@@ -36,7 +37,7 @@ class ActuatorMLP(nn.Module):
 
 
 class NormalizedActuatorNet(nn.Module):
-    """標準化を内蔵した推論用モデル。入力は生の値（cmd[%], vel[rad/s]）、出力は rad/s。"""
+    """標準化を内蔵した推論用モデル。入力は生の値（cmd, state）、出力は state と同じ単位。"""
 
     def __init__(self, mlp, stats):
         super().__init__()
@@ -101,10 +102,10 @@ def train(cfg):
     Xtr_t, ytr_t = to_t(Xtr, ytr)
     Xva_t, yva_t = to_t(Xva, yva)
 
-    # 車輪速度の履歴（後半 L 列）に足すノイズ・ずれを、標準化後の単位に直しておく
+    # state の履歴（後半 L 列）に足すノイズ・ずれを、標準化後の単位に直しておく
     vel_scale = torch.tensor(1.0 / stats["x_std"][L:], dtype=torch.float32, device=dev)
-    noise_std = float(tc.get("vel_noise_std", 0.0))
-    bias_std = float(tc.get("vel_bias_std", 0.0))
+    noise_std = float(tc.get("state_noise_std", 0.0))
+    bias_std = float(tc.get("state_bias_std", 0.0))
 
     mc = cfg["model"]
     mlp = ActuatorMLP(Xtr.shape[1], mc["hidden"], mc["activation"]).to(dev)
@@ -194,7 +195,9 @@ def export(model, stats, cfg):
         yaml.safe_dump({
             "x_mean": stats["x_mean"].tolist(), "x_std": stats["x_std"].tolist(),
             "y_mean": stats["y_mean"], "y_std": stats["y_std"],
-            "input_layout": "[cmd(t), cmd(t-stride), ..., vel(t), vel(t-stride), ...]",
+            "input_layout": "[cmd(t), cmd(t-stride), ..., state(t), state(t-stride), ...]",
+            "columns": cfg["data"]["columns"],
+            "sample_rate_hz": cfg["data"]["sample_rate_hz"],
             "history": cfg["history"],
         }, fp)
     print(f"saved: {path}")
@@ -202,13 +205,12 @@ def export(model, stats, cfg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="config/actuator_net.yaml")
+    ap.add_argument("--config", default="config/rear_wheel.yaml")
     args = ap.parse_args()
     with open(args.config) as fp:
         cfg = yaml.safe_load(fp)
 
     model, stats = train(cfg)
-    
     one_step_eval(model, cfg["data"]["val_files"], cfg)
     rollout_eval(model, cfg["data"]["val_files"], cfg)
     export(model, stats, cfg)

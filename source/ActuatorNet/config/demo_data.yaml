@@ -1,22 +1,33 @@
 # デモ用の合成データの設定（generate_demo_data.py 用）
+# バイク型ロボット（後輪＝速度制御、前輪ステア＝位置制御サーボ）を真似た仮想データ。
 # 実機データではありません。パイプラインの動作確認専用です。
 
 output_dir: data
 sample_rate_hz: 50
 seed: 0
-duration_scale: 0.1       # 論文 Table S.1 の時間に掛ける倍率（0.1 → 合計約11分）
+duration_scale: 0.1       # 下の minutes に掛ける倍率（0.1 → 合計約11分）
 
-# 油圧駆動を真似た仮想アクチュエータ
-actuator:
-  delay_s: 0.24           # 指令から反応までの遅れ（論文 Table S.2 の値）
-  time_constant_s: 0.41   # 1次遅れの時定数（論文 Table S.8 の MPC の値）
-  deadband_pct: 5.0       # この範囲の指令には反応しない [%]
-  max_wheel_vel: 6.0      # 指令100%のときの車輪角速度 [rad/s]（仮の値）
-  hysteresis_rad_s: 0.15  # 向きが変わるときの不感帯 [rad/s]
-  right_gain: 0.97        # 右車輪のゲイン（左右差を作るため）
-  noise_std: 0.02         # エンコーダのノイズ [rad/s]
+# 後輪: 指令 [%] → 角速度 [rad/s]
+rear_actuator:
+  delay_s: 0.06           # 指令から反応までの遅れ（仮の値）
+  time_constant_s: 0.15   # 1次遅れの時定数（仮の値）
+  deadband_pct: 3.0       # この範囲の指令には反応しない [%]
+  max_vel: 30.0           # 指令100%のときの角速度 [rad/s]（仮の値）
+  hysteresis: 0.3         # 静止から動き出すのに必要な速度差 [rad/s]
+  noise_std: 0.05         # エンコーダのノイズ [rad/s]
 
-# 学習用の入力（論文 Table S.1 の構成）
+# 前輪ステア: 指令角 [rad] → 実測角 [rad]
+steer_actuator:
+  delay_s: 0.04           # 通信・サーボ内部の遅れ（仮の値）
+  time_constant_s: 0.06   # 1次遅れの時定数（仮の値）
+  max_rate: 4.0           # 最大角速度 [rad/s]（サーボの速度上限）
+  angle_limit: 0.6        # 機械的な角度の上限 [rad]
+  backlash: 0.01          # ギアのがた [rad]
+  noise_std: 0.002        # 角度センサのノイズ [rad]
+
+# 指令の生成: 振幅は % で作り、ステアは steer_cmd_per_pct を掛けて rad にする
+steer_cmd_per_pct: 0.005  # 100% → 0.5 rad
+
 train_signals:
   sine:
     minutes: 20
@@ -35,10 +46,9 @@ train_signals:
     minutes: 15
   balance:
     minutes: 20
-    std_pct: 25           # バランス中の細かい前後指令を、ローパスしたノイズで真似る
+    std_pct: 25           # バランス中の細かい指令を、ローパスしたノイズで真似る
     cutoff_hz: 1.0
 
-# 検証用の入力
 val_signals:
   balance:
     minutes: 3
@@ -47,4 +57,4 @@ val_signals:
   manual:
     minutes: 8
     max_pct: 80
-    segment_s: [1.0, 4.0]  # 手動操作を、ランダムな目標へなめらかに動く指令で真似る
+    segment_s: [1.0, 4.0]

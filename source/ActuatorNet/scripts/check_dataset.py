@@ -1,6 +1,6 @@
 """
 学習用CSVが dataset.py の前提を満たしているか確認する。
-使い方: python check_dataset.py --config config/actuator_net.yaml
+使い方: python check_dataset.py --config config/rear_wheel.yaml
 """
 import argparse
 
@@ -12,8 +12,8 @@ import yaml
 def check_file(path, cfg):
     d = cfg["data"]
     cols, chk = d["columns"], d["check"]
-    vel_cols = cols["wheel_vel"] if isinstance(cols["wheel_vel"], list) else [cols["wheel_vel"]]
-    need = [cols["time"], cols["cmd"], *vel_cols]
+    state_cols = cols["state"] if isinstance(cols["state"], list) else [cols["state"]]
+    need = [cols["time"], cols["cmd"], *state_cols]
     problems = []
 
     df = pd.read_csv(path)
@@ -34,11 +34,11 @@ def check_file(path, cfg):
     lo, hi = chk["cmd_range"]
     c = df[cols["cmd"]]
     if (c < lo).any() or (c > hi).any():
-        problems.append(f"cmd が範囲 [{lo}, {hi}] を外れています（最小 {c.min():.1f}, 最大 {c.max():.1f}）")
+        problems.append(f"cmd が範囲 [{lo}, {hi}] を外れています（最小 {c.min():.3f}, 最大 {c.max():.3f}）")
 
-    v = df[vel_cols].abs().to_numpy().max()
-    if v > chk["max_abs_wheel_vel"]:
-        problems.append(f"車輪速度の最大値 {v:.2f} rad/s が上限 {chk['max_abs_wheel_vel']} を超えています（単位を確認）")
+    v = df[state_cols].abs().to_numpy().max()
+    if v > chk["max_abs_state"]:
+        problems.append(f"state の最大値 {v:.3f} が上限 {chk['max_abs_state']} を超えています（単位を確認）")
 
     h = cfg["history"]
     min_len = (h["length"] - 1) * h["stride"] + h["predict_ahead"] + 1
@@ -52,7 +52,7 @@ def check_file(path, cfg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="config/actuator_net.yaml")
+    ap.add_argument("--config", default="config/rear_wheel.yaml")
     args = ap.parse_args()
     with open(args.config) as fp:
         cfg = yaml.safe_load(fp)

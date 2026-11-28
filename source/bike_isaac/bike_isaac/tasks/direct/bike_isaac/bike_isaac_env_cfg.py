@@ -88,10 +88,15 @@ class BikeIsaacEnvCfg(DirectRLEnvCfg):
     debug: bool = False
 
     # env
-    decimation = 1      # rendering frequency with frame
+    # [ActuatorNet] 方策の周期を ActuatorNet と同じ 50 Hz にそろえる（sim.dt 1/100 × 2 = 0.02 s）
+    #   decimation = 1 のままだと方策は 100 Hz で、ActuatorNet（50 Hz）は行動を1回おきにしか読まない
+    decimation = 2      # rendering frequency with frame
     episode_length_s = 30.0  # maximum episode length in seconds
+    # [ActuatorNet] 1: 後輪だけを方策が動かす（ステアは actuator_net_env.yaml の fixed_cmd）
+    #               2: 後輪とステアの両方を方策が動かす（2つ目の出力 × steering.cmd_scale [rad]）
     action_space = 1     # - spaces definition
-    observation_space = 2  # - spaces definition
+    # [修正] _get_observations はロール角・ロール角速度・前回の行動の3つを返すので 3
+    observation_space = 3  # - spaces definition
     state_space = 0     # 保持すべき内部状態の数
 
     # simulation. recommended is 1/120
@@ -124,13 +129,16 @@ class BikeIsaacEnvCfg(DirectRLEnvCfg):
     fork_dof_name = "fork_yaw"
     back_tire_dof_name = "back_tire_pitch"
 
+    # [ActuatorNet] 設定ファイルの場所（ActuatorNet のパラメータはこの yaml にまとめる）
+    actuator_net_cfg_path: str = os.path.join(os.path.dirname(__file__), "config", "actuator_net_env.yaml")
+
     # - action scale. now don't use torque control, so this is not used
     # action_scale = 0.0  # [N]
 
-    actuator_net_cfg_path: str = os.path.join(os.path.dirname(__file__), "config", "actuator_net_env.yaml")
-
     # - reward scales
         # reward
+    # [要確認] 報酬は rew_scale_roll_angle * |roll| なので、正の値だとロール角が大きいほど報酬が増える。
+    #   「傾きを小さく保つ」が目的なら負の値（ペナルティ）にする
     rew_scale_roll_angle = 1.0
         # penalty
     rew_scale_roll_vel = -0.01

@@ -1,18 +1,25 @@
-"""ログCSVから actuator net の学習サンプル（履歴特徴量と目標値）を作る。torch 不要。"""
+"""
+ログCSVから actuator net の学習サンプル（履歴特徴量と目標値）を作る。torch 不要。
+
+1つのアクチュエータにつき「指令 cmd」と「応答 state」の2列を使う。
+  - 後輪:     cmd = 後輪の指令 [%],        state = 後輪の角速度 [rad/s]
+  - ステア:   cmd = ステア角の指令 [rad],  state = ステア角の実測値 [rad]
+どの列を使うかは設定 yaml の data.columns で決める。
+"""
 import numpy as np
 import pandas as pd
 
 
 def load_log(path, cfg):
-    """1本のログを読み、(cmd, wheel_vel) の1次元配列を返す。"""
+    """1本のログを読み、(cmd, state) の1次元配列を返す。state が複数列なら平均する。"""
     cols = cfg["data"]["columns"]
     df = pd.read_csv(path)
     cmd = df[cols["cmd"]].to_numpy(dtype=np.float64)
-    vel_cols = cols["wheel_vel"]
-    if isinstance(vel_cols, str):
-        vel_cols = [vel_cols]
-    vel = df[vel_cols].to_numpy(dtype=np.float64).mean(axis=1)
-    return cmd, vel
+    state_cols = cols["state"]
+    if isinstance(state_cols, str):
+        state_cols = [state_cols]
+    state = df[state_cols].to_numpy(dtype=np.float64).mean(axis=1)
+    return cmd, state
 
 
 def history_indices(cfg):
@@ -21,10 +28,10 @@ def history_indices(cfg):
     return np.arange(h["length"]) * h["stride"]
 
 
-def make_samples(cmd, vel, cfg):
+def make_samples(cmd, state, cfg):
     """
-    特徴量 X: [cmd(t), cmd(t-s), ..., vel(t), vel(t-s), ...]  形状 (N, 2*length)
-    目標値 y: vel(t + predict_ahead)                         形状 (N,)
+    特徴量 X: [cmd(t), cmd(t-s), ..., state(t), state(t-s), ...]  形状 (N, 2*length)
+    目標値 y: state(t + predict_ahead)                             形状 (N,)
     """
     offs = history_indices(cfg)
     ahead = cfg["history"]["predict_ahead"]
@@ -34,16 +41,16 @@ def make_samples(cmd, vel, cfg):
         return np.empty((0, 2 * len(offs))), np.empty((0,))
     t = np.arange(start, end)
     idx = t[:, None] - offs[None, :]
-    X = np.concatenate([cmd[idx], vel[idx]], axis=1)
-    y = vel[t + ahead]
+    X = np.concatenate([cmd[idx], state[idx]], axis=1)
+    y = state[t + ahead]
     return X, y
 
 
 def build_dataset(files, cfg):
     Xs, ys = [], []
     for f in files:
-        cmd, vel = load_log(f, cfg)
-        X, y = make_samples(cmd, vel, cfg)
+        cmd, state = load_log(f, cfg)
+        X, y = make_samples(cmd, state, cfg)
         Xs.append(X)
         ys.append(y)
     return np.concatenate(Xs), np.concatenate(ys)

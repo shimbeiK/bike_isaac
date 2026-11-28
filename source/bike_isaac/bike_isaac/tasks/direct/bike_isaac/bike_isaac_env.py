@@ -15,7 +15,7 @@ from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
 from isaaclab.utils.math import sample_uniform, euler_xyz_from_quat
 from isaaclab.sensors import ImuCfg, Imu
 from .bike_isaac_env_cfg import BikeIsaacEnvCfg
-from .ActuatorNet_driver import ActuatorNetDriver  # [ActuatorNet] 追加
+from .actuator_net_driver import ActuatorNetDriver, load_actuator_net_cfg  # [ActuatorNet]
 from pxr import UsdPhysics
 
 # [ActuatorNet] 設定ファイルの既定の場所（env cfg に actuator_net_cfg_path があればそちらを使う）
@@ -46,23 +46,40 @@ class BikeIsaacEnv(DirectRLEnv):
         self.calculated_roll = torch.zeros(self.num_envs, device=self.device)
         self.calculated_roll_vel = torch.zeros(self.num_envs, device=self.device)
 
-        # [ActuatorNet] 初期化
-        self.actions = torch.zeros(self.num_envs, 1, device=self.device)
-        self._wheel_target = torch.zeros(self.num_envs, 1, device=self.device)
+        # [ActuatorNet] 初期化 ------------------------------------------------------------
+        self.actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
+        self._rear_target = torch.zeros(self.num_envs, 1, device=self.device)   # 後輪の速度目標 [rad/s]
+        self._steer_target = torch.zeros(self.num_envs, 1, device=self.device)  # ステアの位置目標（関節角）[rad]
         self._physics_step_count = 0
+
         cfg_path = getattr(self.cfg, "actuator_net_cfg_path", DEFAULT_ACTUATOR_NET_CFG)
-        self.act_net = ActuatorNetDriver(cfg_path, self.num_envs, self.device)
-        if not self.act_net.enabled:
-            self.act_net = None
+        an_cfg, base_dir = load_actuator_net_cfg(cfg_path)
+        steer_cfg = an_cfg["steering"]
+        self._steer_offset = float(steer_cfg.get("joint_offset", 0.0))
+        self._steer_fixed_cmd = float(steer_cfg["fixed_cmd"])  # シミュレーションの関節角で書いた値
+
+        rear = ActuatorNetDriver("rear_wheel", an_cfg["rear_wheel"], base_dir, self.num_envs, self.device)
+        steer = ActuatorNetDriver("steering", steer_cfg, base_dir, self.num_envs, self.device)
+        # 指令の変換（action_to_cmd）は無効でも使うので、ドライバーは常に持ち、推論するかは enabled で決める
+        self.rear_net: ActuatorNetDriver = rear
+        self.steer_net: ActuatorNetDriver = steer
+        self._rear_every = self._steps_per_net(rear)
+        self._steer_every = self._steps_per_net(steer)
+        # ---------------------------------------------------------------------------------
+
+    def _steps_per_net(self, driver: ActuatorNetDriver) -> int:
+        """[ActuatorNet] ActuatorNet を物理演算の何ステップごとに回すか。"""
+        sim_dt = self.cfg.sim.dt
+        ratio = driver.net_dt / sim_dt
+        every = max(1, round(ratio))
+        if driver.enabled:
+            if abs(ratio - every) > 1e-6:
+                print(f"[ActuatorNet:{driver.name}] 警告: 周期 {driver.net_dt:.4f} s が sim.dt {sim_dt:.4f} s の"
+                      f"整数倍ではありません。{every} ステップごとに回します")
+            print(f"[ActuatorNet:{driver.name}] 有効: {driver.sample_rate_hz:.0f} Hz（物理演算 {every} ステップごと）")
         else:
-            # ActuatorNet は学習データの周期（例: 50 Hz）で回す。物理演算の何ステップごとかを決める
-            sim_dt = self.cfg.sim.dt
-            ratio = self.act_net.net_dt / sim_dt
-            self._net_every = max(1, round(ratio))
-            if abs(ratio - self._net_every) > 1e-6:
-                print(f"[ActuatorNet] 警告: net の周期 {self.act_net.net_dt:.4f} s が sim.dt {sim_dt:.4f} s の"
-                      f"整数倍ではありません。{self._net_every} ステップごとに回します")
-            print(f"[ActuatorNet] 有効: {self.act_net.sample_rate_hz:.0f} Hz（物理演算 {self._net_every} ステップごと）")
+            print(f"[ActuatorNet:{driver.name}] 無効（従来の動作）")
+        return every
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -95,28 +112,45 @@ class BikeIsaacEnv(DirectRLEnv):
         self.actions = actions.clone()
         debug_print(self, "input action:", self.actions[:, 0])
 
+    # [ActuatorNet] ステアの指令（実機の角度の基準: 直進 = 0 rad）
+    def _steer_cmd(self) -> torch.Tensor:
+        if self.actions.shape[1] >= 2:
+            return self.steer_net.action_to_cmd(self.actions[:, 1])
+        return torch.full((self.num_envs,), self._steer_fixed_cmd - self._steer_offset, device=self.device)
+
     def _apply_action(self) -> None:
-        target_angle = torch.full((self.num_envs, 1), math.pi / 3, device=self.device)
-        actuator = self.robot.actuators["back_tire_pitch"]
-        velocity_limit = actuator.velocity_limit_sim[:, 0]
+        rear_actuator = self.robot.actuators["back_tire_pitch"]
+        velocity_limit = rear_actuator.velocity_limit_sim[:, 0]
+        rear_idx = self._back_tire_dof_idx[0]
+        fork_idx = self._fork_dof_idx[0]
 
-        if self.act_net is None:
+        # --- 後輪: 指令 [%] → ActuatorNet → 角速度の予測 ω̂ → 速度目標 ---
+        if not self.rear_net.enabled:
             # 従来どおり: 方策の出力 × 速度上限 をそのまま速度目標にする
-            self._wheel_target = self.actions * velocity_limit.unsqueeze(-1)
-        else:
-            # [ActuatorNet] net の周期ごとに ω̂ を予測し、その間は同じ目標を保つ
-            if self._physics_step_count % self._net_every == 0:
-                wheel_vel = self.robot.data.joint_vel[:, self._back_tire_dof_idx[0]]
-                omega_hat = self.act_net.step(self.actions[:, 0], wheel_vel)
-                omega_hat = torch.clamp(omega_hat, -velocity_limit, velocity_limit)
-                self._wheel_target = omega_hat.unsqueeze(-1)
-                debug_print(self, "cmd [%]:", self.act_net.action_to_cmd(self.actions[0, 0]).item(),
-                            " predicted ω̂:", omega_hat[0].item())
-            self._physics_step_count += 1
+            self._rear_target = self.actions[:, 0:1] * velocity_limit.unsqueeze(-1)
+        elif self._physics_step_count % self._rear_every == 0:
+            rear_cmd = self.rear_net.action_to_cmd(self.actions[:, 0])
+            rear_vel = self.robot.data.joint_vel[:, rear_idx]
+            omega_hat = self.rear_net.step(rear_cmd, rear_vel)
+            self._rear_target = torch.clamp(omega_hat, -velocity_limit, velocity_limit).unsqueeze(-1)
+            debug_print(self, "rear cmd [%]:", rear_cmd[0].item(), " predicted ω̂:", omega_hat[0].item())
 
-        self.robot.set_joint_velocity_target(self._wheel_target, joint_ids=self._back_tire_dof_idx)
-        self.robot.set_joint_position_target(target_angle, joint_ids=self._fork_dof_idx)
-        debug_print(self, "actual velocity:", self.robot.data.joint_vel[0, self._back_tire_dof_idx[0]])
+        # --- ステア: 指令角 → ActuatorNet → ステア角の予測 θ̂ → 位置目標 ---
+        steer_cmd = self._steer_cmd()
+        if not self.steer_net.enabled:
+            # 従来どおり: 指令角をそのまま位置目標にする
+            self._steer_target = (steer_cmd + self._steer_offset).unsqueeze(-1)
+        elif self._physics_step_count % self._steer_every == 0:
+            steer_angle = self.robot.data.joint_pos[:, fork_idx] - self._steer_offset
+            theta_hat = self.steer_net.step(steer_cmd, steer_angle)
+            self._steer_target = (theta_hat + self._steer_offset).unsqueeze(-1)
+            debug_print(self, "steer cmd [rad]:", steer_cmd[0].item(), " predicted θ̂:", theta_hat[0].item())
+
+        self._physics_step_count += 1
+        self.robot.set_joint_velocity_target(self._rear_target, joint_ids=self._back_tire_dof_idx)
+        self.robot.set_joint_position_target(self._steer_target, joint_ids=self._fork_dof_idx)
+        debug_print(self, "actual rear vel:", self.robot.data.joint_vel[0, rear_idx].item(),
+                    " actual steer:", self.robot.data.joint_pos[0, fork_idx].item())
         debug_print(self, "")
 
     def _get_observations(self) -> dict:
@@ -177,14 +211,23 @@ class BikeIsaacEnv(DirectRLEnv):
         self.robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
         self.robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
 
-        # [ActuatorNet] リセットした環境の履歴を静止状態で埋め直す
+        # [ActuatorNet] リセットした環境の履歴を、静止状態がずっと続いていたものとして埋め直す
         # （__init__ の途中で呼ばれても落ちないよう、属性の有無を確認する）
-        if hasattr(self, "_wheel_target"):
-            self.actions[env_ids] = 0.0
-            self._wheel_target[env_ids] = 0.0
-        if getattr(self, "act_net", None) is not None:
-            ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
-            self.act_net.reset(ids, joint_vel[:, self._back_tire_dof_idx[0]])
+        rear_net: ActuatorNetDriver | None = getattr(self, "rear_net", None)
+        steer_net: ActuatorNetDriver | None = getattr(self, "steer_net", None)
+        if rear_net is None or steer_net is None:
+            return
+        ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+        self.actions[ids] = 0.0
+        rear_vel0 = joint_vel[:, self._back_tire_dof_idx[0]]
+        steer_pos0 = joint_pos[:, self._fork_dof_idx[0]]
+        self._rear_target[ids] = rear_vel0.unsqueeze(-1)
+        self._steer_target[ids] = steer_pos0.unsqueeze(-1)
+        if rear_net.enabled:
+            rear_net.reset(ids, torch.zeros_like(rear_vel0), rear_vel0)
+        if steer_net.enabled:
+            steer_angle0 = steer_pos0 - self._steer_offset
+            steer_net.reset(ids, steer_angle0, steer_angle0)  # 指令 = 現在角（動いていない状態）
 
 
 @torch.jit.script

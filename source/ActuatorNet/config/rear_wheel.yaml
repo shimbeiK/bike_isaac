@@ -1,0 +1,53 @@
+# 後輪 ActuatorNet の学習設定（後輪の指令 → 後輪の角速度）
+# 初期値は論文 arXiv:2611.18365 の SSL 設定。rollout 対策の値は独自の追加。
+
+data:
+  train_files:            # 学習用ログ（CSV, 50 Hz）。後輪とステアで同じファイルを使ってよい
+    - data/train_sine.csv
+    - data/train_ramp.csv
+    - data/train_step.csv
+    - data/train_balance.csv
+    - data/train_zero.csv
+  val_files:              # 検証用ログ（学習と別の走行。ファイル単位で分ける）
+    - data/val_balance.csv
+    - data/val_manual.csv
+  columns:
+    time: t               # 時刻 [s]（等間隔 0.02 s）
+    cmd: rear_cmd         # 後輪の指令 [%]（-100〜100）
+    state: rear_vel       # 後輪の角速度 [rad/s]
+  sample_rate_hz: 50
+  check:                  # check_dataset.py 用
+    dt_tolerance: 0.002   # 時刻間隔の許容誤差 [s]
+    cmd_range: [-100.0, 100.0]
+    max_abs_state: 60.0   # [rad/s] これを超えたら異常値として警告
+
+history:
+  length: 30              # 履歴点数
+  stride: 3               # 何点おきに取るか（30点 x 3 = 1.8 s）
+  predict_ahead: 1        # 何ステップ先を予測するか（1 = 0.02 s 先）
+
+model:
+  hidden: [32, 32, 32]
+  activation: softsign
+
+train:
+  batch_size: 256
+  lr: 1.0e-3
+  max_epochs: 500
+  early_stop_patience: 30 # 採用基準の値がこのエポック数改善しなければ停止
+  seed: 0
+  device: cpu
+  # --- rollout 対策 ---
+  state_noise_std: 0.03   # 履歴に足す独立ノイズ [rad/s]（0 で無効）
+  state_bias_std: 0.05    # 履歴全体に足す同じずれ [rad/s]（0 で無効）
+  select_by: rollout      # rollout: 検証の rollout 誤差で採用 / val_loss: 検証損失で採用
+  rollout_eval_every: 5   # rollout 評価を何エポックごとに行うか
+
+eval:
+  rollout_seconds: null   # 自己回帰評価の長さ [s]。null でファイル全体
+  max_lag_steps: 25       # 遅れ推定で探す最大ずれ（±0.5 s）
+
+output:
+  dir: models
+  torchscript_name: rear_wheel_actnet.pt
+  stats_name: rear_wheel_actnet_stats.yaml

@@ -1,0 +1,52 @@
+# ステア ActuatorNet の学習設定（ステア角の指令 → ステア角の実測値）
+# サーボは電動・位置制御なので、遅れは後輪より短いと想定し、履歴を 0.6 s にしている（要調整）。
+
+data:
+  train_files:
+    - data/train_sine.csv
+    - data/train_ramp.csv
+    - data/train_step.csv
+    - data/train_balance.csv
+    - data/train_zero.csv
+  val_files:
+    - data/val_balance.csv
+    - data/val_manual.csv
+  columns:
+    time: t
+    cmd: steer_cmd        # ステア角の指令 [rad]
+    state: steer_angle    # ステア角の実測値 [rad]
+  sample_rate_hz: 50
+  check:
+    dt_tolerance: 0.002
+    cmd_range: [-1.0, 1.0]   # [rad]
+    max_abs_state: 1.2       # [rad] これを超えたら異常値として警告
+
+history:
+  length: 30              # 30点 x ストライド1 = 0.6 s（最大遅れより長くする）
+  stride: 1
+  predict_ahead: 1
+
+model:
+  hidden: [32, 32, 32]
+  activation: softsign
+
+train:
+  batch_size: 256
+  lr: 1.0e-3
+  max_epochs: 500
+  early_stop_patience: 30
+  seed: 0
+  device: cpu
+  state_noise_std: 0.003  # [rad]
+  state_bias_std: 0.005   # [rad]
+  select_by: rollout
+  rollout_eval_every: 5
+
+eval:
+  rollout_seconds: null
+  max_lag_steps: 25
+
+output:
+  dir: models
+  torchscript_name: steering_actnet.pt
+  stats_name: steering_actnet_stats.yaml
