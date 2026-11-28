@@ -74,6 +74,6 @@ tests/
 **/tactile_record/*
 **/gelsight_r15_data/*
 
-**/assets/*
-**ActuatorNet/data/*
-**ActuatorNet/models/*
+**/assets/
+**/ActuatorNet/data/
+**/ActuatorNet/models/
