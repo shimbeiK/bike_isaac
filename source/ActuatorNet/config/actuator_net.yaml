@@ -33,14 +33,22 @@ model:
 
 train:
   batch_size: 256
-  lr: 1.0e-3
-  max_epochs: 500
-  early_stop_patience: 20 # 検証損失がこのエポック数改善しなければ停止
+  # lr: 1.0e-3              # 3.0e-4 でも rollout は改善しなかったので元に戻した
+  lr: 0.0             # 3.0e-4 でも rollout は改善しなかったので元に戻した
+  max_epochs: 50000     # 学習の最大エポック数：どれだけ学習したら停止するか
+  early_stop_patience: 30 # 採用基準の値がこのエポック数改善しなければ停止
   seed: 0
-  device: cpu
+  device: cuda
+  # --- rollout 対策 ---
+  # vel_noise_std: 0.03     # 車輪速度の履歴に足す独立ノイズ [rad/s]（0 で無効）
+  vel_noise_std: 0.0     # 車輪速度の履歴に足す独立ノイズ [rad/s]（0 で無効）
+  # vel_bias_std: 0.05      # 履歴全体に足す同じずれ [rad/s]（0 で無効）
+  vel_bias_std: 0.0      # 履歴全体に足す同じずれ [rad/s]（0 で無効）
+  select_by: rollout      # rollout: 検証の rollout 誤差で採用 / val_loss: 従来どおり
+  rollout_eval_every: 5   # rollout 評価を何エポックごとに行うか
 
 eval:
-  rollout_seconds: 10.0   # 予測値を履歴に戻して回す自己回帰評価の長さ
+  rollout_seconds: null   # 自己回帰評価の長さ [s]。null でファイル全体
   max_lag_steps: 25       # 遅れ推定で探す最大ずれ（±0.5 s）
 
 output:

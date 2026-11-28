@@ -1,0 +1,50 @@
+# デモ用の合成データの設定（generate_demo_data.py 用）
+# 実機データではありません。パイプラインの動作確認専用です。
+
+output_dir: data
+sample_rate_hz: 50
+seed: 0
+duration_scale: 0.1       # 論文 Table S.1 の時間に掛ける倍率（0.1 → 合計約11分）
+
+# 油圧駆動を真似た仮想アクチュエータ
+actuator:
+  delay_s: 0.24           # 指令から反応までの遅れ（論文 Table S.2 の値）
+  time_constant_s: 0.41   # 1次遅れの時定数（論文 Table S.8 の MPC の値）
+  deadband_pct: 5.0       # この範囲の指令には反応しない [%]
+  max_wheel_vel: 6.0      # 指令100%のときの車輪角速度 [rad/s]（仮の値）
+  hysteresis_rad_s: 0.15  # 向きが変わるときの不感帯 [rad/s]
+  right_gain: 0.97        # 右車輪のゲイン（左右差を作るため）
+  noise_std: 0.02         # エンコーダのノイズ [rad/s]
+
+# 学習用の入力（論文 Table S.1 の構成）
+train_signals:
+  sine:
+    minutes: 20
+    amplitudes_pct: [-30, -20, -10, 10, 20, 30]
+    freq_hz: [0.2, 1.67]
+  ramp:
+    minutes: 25
+    amplitudes_pct: [-70, -60, -50, -40, -30, -20, -10, 10, 20, 30, 40, 50, 60, 70]
+    rise_time_s: [0.5, 2.85]
+  step:
+    minutes: 27
+    amplitude_step_pct: 5
+    max_pct: 100
+    hold_s: [1.0, 3.0]
+  zero:
+    minutes: 15
+  balance:
+    minutes: 20
+    std_pct: 25           # バランス中の細かい前後指令を、ローパスしたノイズで真似る
+    cutoff_hz: 1.0
+
+# 検証用の入力
+val_signals:
+  balance:
+    minutes: 3
+    std_pct: 25
+    cutoff_hz: 1.0
+  manual:
+    minutes: 8
+    max_pct: 80
+    segment_s: [1.0, 4.0]  # 手動操作を、ランダムな目標へなめらかに動く指令で真似る

@@ -11,10 +11,13 @@
 actuator_net/
 ├── README.md                  # この文書
 ├── config/
-│   └── actuator_net.yaml      # パラメータはすべてここに書く
-├── check_dataset.py           # データ形式のチェック
-├── dataset.py                 # CSV読み込み・履歴特徴量の作成・評価指標
-├── train_actuator_net.py      # 学習・評価・TorchScript書き出し
+│   ├── actuator_net.yaml      # パラメータはすべてここに書く
+│   └── demo_data.yaml         # デモデータ生成の設定
+├── scripts/
+│   ├── generate_demo_data.py      # デモ用の合成データを作る
+│   ├── check_dataset.py           # データ形式のチェック
+│   ├── dataset.py                 # CSV読み込み・履歴特徴量の作成・評価指標
+│   ├── train_actuator_net.py      # 学習・評価・TorchScript書き出し
 ├── data/                      # 学習・検証用CSV（50 Hz、等間隔）
 │   └── raw/                   # CANの生ログ（加工前のまま保存）
 └── models/                    # 学習結果の出力先（自動で作られる）
@@ -32,6 +35,24 @@ actuator_net/
 | 4 | 動作確認: `python -c "import torch, numpy, pandas, yaml; print('ok')"` | 約1分 |
 
 GPU は不要です（CPU で約5〜15分で学習が終わる規模です）。
+
+---
+
+## 2.5 デモデータで試す（実機データがない場合）
+
+公開されている実機データはありません（論文の Dryad データは図の描画用のみ）。
+そこで、油圧駆動を真似た仮想アクチュエータで合成データを作るスクリプトを用意しています。**実機データではないので、パイプラインの動作確認専用です。**
+
+| 手順 | コマンド | 目安 |
+|---|---|---|
+| 1 | デモデータを作る: `python generate_demo_data.py --config config/demo_data.yaml` | 約30秒 |
+| 2 | 形式チェック: `python check_dataset.py --config config/actuator_net.yaml` | 約10秒 |
+| 3 | 学習: `python train_actuator_net.py --config config/actuator_net.yaml` | 約2〜5分 |
+
+- 作られるファイル: `data/train_{sine,ramp,step,zero,balance}.csv`, `data/val_{balance,manual}.csv`（`actuator_net.yaml` の初期設定と同じ名前）
+- 仮想アクチュエータの特性（`config/demo_data.yaml` の `actuator`）: 遅れ 0.24 s、1次遅れ 0.41 s、不感帯 5%、最大 6 rad/s、ヒステリシス、左右差、ノイズ
+- `duration_scale: 0.1` で論文の 1/10 の長さ（約11分）。`1.0` にすると論文と同じ約107分になります。
+- 注意: `generate_demo_data.py` は `data/` の同名ファイルを上書きします。実機データは別のフォルダに置いてください。
 
 ---
 
@@ -127,7 +148,7 @@ t,cmd,wheel_vel_left,wheel_vel_right
 | 評価 | 内容 | 何がわかるか |
 |---|---|---|
 | `[1-step]` | 実測の履歴を使って 1 ステップ先を予測 | モデル単体の精度 |
-| `[rollout]` | 予測値を履歴に戻しながら 10 s 回す | シミュレーションに入れたときの誤差の累積 |
+| `[rollout]` | 予測値を履歴に戻しながらファイル全体を回す | シミュレーションに入れたときの誤差の累積 |
 
 | 指標 | 意味 | 論文の検証データの値（Table S.2） |
 |---|---|---|
@@ -137,7 +158,26 @@ t,cmd,wheel_vel_left,wheel_vel_right
 | `lag_s` | 予測の遅れ [s]（正規化相互相関で推定） | 0.0〜−0.02 |
 
 **判断の目安**
-- `[1-step]` は良いのに `[rollout]` が大きく悪い場合 → 学習データを増やす（特に検証で悪かった種類の入力）。
+- **`[rollout]` の値を最も重視します。** シミュレーションでは、actuator net の予測値がそのまま次の入力履歴になるからです。
+- `[1-step]` は良いのに `[rollout]` が大きく悪い場合 → 6.1 の対策を順に試します。
+
+### 6.1 rollout 誤差の対策
+
+1ステップの予測誤差（MSE）だけを最小にすると、rollout の安定性は保証されません。デモデータでの試行では、次のことが分かりました。
+
+| 試したこと | val_manual の rollout 平均絶対誤差 |
+|---|---|
+| 初期設定（lr 1e-3、検証損失で採用） | 0.130 rad/s |
+| lr を 3e-4 に下げる | 0.871 rad/s（悪化） |
+
+学習率では解決しないため、次の対策を入れています（`config/actuator_net.yaml` の `train`）。
+
+1. **履歴へのノイズとずれの追加**（`vel_noise_std`, `vel_bias_std`）：学習時に車輪速度の履歴へ、点ごとのノイズと、履歴全体に共通するずれを足します。正解は元の値のままにするので、モデルは「履歴が少しずれていても正しい値へ戻る」ことを学びます。
+   - 注意：ずれを大きくしすぎると、指令から決まる速度へ強く引き戻すモデルになります。シミュレーションで外乱によって車輪速度が変わったときの反応が鈍くなるので、0.05 rad/s 程度から始めます。
+2. **rollout 誤差でモデルを選ぶ**（`select_by: rollout`）：検証データの rollout 平均絶対誤差が最小のエポックを採用します。`rollout_eval_every` エポックごとに評価します。
+3. **データを増やす**：デモデータなら `config/demo_data.yaml` の `duration_scale` を `1.0` にします。実機なら、rollout が悪かった種類の入力（例：高い速度でゆっくり変わる指令）を追加で記録します。
+
+効果を比べるときは、1 と 2 を片方ずつ有効にして（`vel_noise_std: 0`, `vel_bias_std: 0` や `select_by: val_loss` に戻して）、rollout の値を比べます。
 - `p95` が `mae` の 3 倍を大きく超える場合 → 外れ値が多い可能性があります。`nn.MSELoss()` を `nn.HuberLoss()` に変えることを検討します。
 - `lag_s` が 0 から大きくずれる場合 → 履歴の長さ（`history.length`、`history.stride`）を見直します。
 
@@ -183,8 +223,12 @@ t,cmd,wheel_vel_left,wheel_vel_right
 | `train.batch_size` | 256 | ミニバッチの大きさ |
 | `train.lr` | 1.0e-3 | 学習率 |
 | `train.max_epochs` | 500 | 最大エポック数 |
-| `train.early_stop_patience` | 20 | 検証損失が改善しないとき何エポックで止めるか |
-| `eval.rollout_seconds` | 10.0 | 自己回帰評価の長さ [s] |
+| `train.early_stop_patience` | 30 | 採用基準の値が改善しないとき何エポックで止めるか |
+| `train.vel_noise_std` | 0.03 | 車輪速度の履歴に足す独立ノイズ [rad/s]（0 で無効） |
+| `train.vel_bias_std` | 0.05 | 履歴全体に足す共通のずれ [rad/s]（0 で無効） |
+| `train.select_by` | rollout | `rollout`: rollout 誤差で採用 / `val_loss`: 検証損失で採用 |
+| `train.rollout_eval_every` | 5 | rollout 評価の間隔 [エポック] |
+| `eval.rollout_seconds` | null | 自己回帰評価の長さ [s]。null でファイル全体 |
 | `eval.max_lag_steps` | 25 | 遅れ推定で探す最大ずれ [step] |
 
 論文に書かれていて、このコードで論文と同じにしている値：履歴（30 点・ストライド 3・1.8 s）、予測先（0.02 s）、構造（3×32・SoftSign・線形出力）、損失（MSE）、最適化手法（Adam）、早期停止。
@@ -194,7 +238,9 @@ t,cmd,wheel_vel_left,wheel_vel_right
 
 ## 9. 既知の制約
 
-- 学習本体（`train_actuator_net.py`）は、作成環境に PyTorch がなかったため、構文チェックしかしていません。初回は小さなデータで動くか確認してください。
+- 学習本体（`train_actuator_net.py`）は、作成環境に PyTorch がなかったため、構文チェックしかしていません。初期版はユーザー環境で動作を確認済みです。6.1 の対策を入れた版は未実行です。
+- `select_by: rollout` では検証データをモデル選びに使うので、検証の数字はやや良く出ます。最終確認には、学習にも選択にも使っていない別のログを使うのが理想です。
+- ノイズとずれのパラメータ（`vel_noise_std`, `vel_bias_std`）と、ノイズを使ったバッチサイズ・学習率は、論文に書かれていない独自の追加です。
 - `dataset.py` と `check_dataset.py` は、合成データで動作を確認済みです。
 - 論文には PD ゲインと物理演算の時間刻みが書かれていないので、Isaac Lab 側の値は実機ログとの比較で決める必要があります。
 

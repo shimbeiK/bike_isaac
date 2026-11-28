@@ -1,6 +1,11 @@
 """
 actuator net を学習し、1ステップ評価・自己回帰評価・TorchScript 書き出しまで行う。
 使い方: python train_actuator_net.py --config config/actuator_net.yaml
+
+rollout 対策（config の train セクション）:
+  - vel_noise_std / vel_bias_std: 学習時に「車輪速度の履歴」へノイズとずれを足す。
+    自分の予測誤差が履歴に入っても、正しい値へ戻るように学習させるため。
+  - select_by: rollout にすると、検証データの rollout 誤差が最小のモデルを採用する。
 """
 import argparse
 import os
@@ -46,11 +51,41 @@ class NormalizedActuatorNet(nn.Module):
         return self.mlp(z) * self.y_std + self.y_mean
 
 
+# ---------- rollout（予測値を履歴に戻して回す） ----------
+
+def rollout_predict(model, cmd, vel, cfg, device="cpu"):
+    """最初の履歴だけ実測値を使い、あとは予測値を履歴に戻して回す。(pred, true) を返す。"""
+    offs = history_indices(cfg)
+    sr = cfg["data"]["sample_rate_hz"]
+    sec = cfg["eval"]["rollout_seconds"]
+    start = offs[-1]
+    end = len(cmd) - 1 if sec is None else min(len(cmd) - 1, start + int(sec * sr))
+    sim_vel = vel.copy()
+    x = torch.empty(1, 2 * len(offs), dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for t in range(start, end):
+            idx = t - offs
+            x[0] = torch.from_numpy(np.concatenate([cmd[idx], sim_vel[idx]]).astype(np.float32))
+            sim_vel[t + 1] = model(x).item()
+    return sim_vel[start + 1:end + 1], vel[start + 1:end + 1]
+
+
+def mean_rollout_mae(model, logs, cfg, device):
+    maes = []
+    for cmd, vel in logs:
+        p, y = rollout_predict(model, cmd, vel, cfg, device)
+        maes.append(np.abs(p - y).mean())
+    return float(np.mean(maes))
+
+
+# ---------- 学習 ----------
+
 def train(cfg):
     tc = cfg["train"]
     torch.manual_seed(tc["seed"])
     np.random.seed(tc["seed"])
     dev = torch.device(tc["device"])
+    L = cfg["history"]["length"]
 
     Xtr, ytr = build_dataset(cfg["data"]["train_files"], cfg)
     Xva, yva = build_dataset(cfg["data"]["val_files"], cfg)
@@ -66,33 +101,60 @@ def train(cfg):
     Xtr_t, ytr_t = to_t(Xtr, ytr)
     Xva_t, yva_t = to_t(Xva, yva)
 
+    # 車輪速度の履歴（後半 L 列）に足すノイズ・ずれを、標準化後の単位に直しておく
+    vel_scale = torch.tensor(1.0 / stats["x_std"][L:], dtype=torch.float32, device=dev)
+    noise_std = float(tc.get("vel_noise_std", 0.0))
+    bias_std = float(tc.get("vel_bias_std", 0.0))
+
     mc = cfg["model"]
     mlp = ActuatorMLP(Xtr.shape[1], mc["hidden"], mc["activation"]).to(dev)
+    wrapped = NormalizedActuatorNet(mlp, stats).to(dev)  # rollout 評価用（mlp と重みを共有）
     opt = torch.optim.Adam(mlp.parameters(), lr=tc["lr"])
     loss_fn = nn.MSELoss()
 
-    best_val, best_state, wait = np.inf, None, 0
+    select_by = tc.get("select_by", "val_loss")
+    eval_every = int(tc.get("rollout_eval_every", 5))
+    val_logs = [load_log(f, cfg) for f in cfg["data"]["val_files"]]
+
+    best_score, best_state, wait = np.inf, None, 0
     n = len(ytr_t)
     for epoch in range(tc["max_epochs"]):
         mlp.train()
         perm = torch.randperm(n, device=dev)
         for i in range(0, n, tc["batch_size"]):
             b = perm[i:i + tc["batch_size"]]
+            xb = Xtr_t[b].clone()
+            if noise_std > 0 or bias_std > 0:
+                noise = torch.randn(len(b), L, device=dev) * noise_std
+                bias = torch.randn(len(b), 1, device=dev) * bias_std
+                xb[:, L:] += (noise + bias) * vel_scale
             opt.zero_grad()
-            loss = loss_fn(mlp(Xtr_t[b]), ytr_t[b])
+            loss = loss_fn(mlp(xb), ytr_t[b])
             loss.backward()
             opt.step()
 
         mlp.eval()
         with torch.no_grad():
             val = loss_fn(mlp(Xva_t), yva_t).item()
-        if val < best_val - 1e-6:
-            best_val, wait = val, 0
+
+        if select_by == "rollout":
+            if epoch % eval_every != 0:
+                continue
+            score = mean_rollout_mae(wrapped, val_logs, cfg, dev)
+            msg = f"epoch {epoch:4d}  val_mse(norm) {val:.5f}  rollout_mae {score:.4f}"
+            step = eval_every
+        else:
+            score = val
+            msg = f"epoch {epoch:4d}  val_mse(norm) {val:.5f}"
+            step = 1
+
+        if score < best_score - 1e-6:
+            best_score, wait = score, 0
             best_state = {k: v.clone() for k, v in mlp.state_dict().items()}
         else:
-            wait += 1
-        if epoch % 10 == 0:
-            print(f"epoch {epoch:4d}  val_mse(norm) {val:.5f}  best {best_val:.5f}")
+            wait += step
+        if select_by == "rollout" or epoch % 10 == 0:
+            print(f"{msg}  best {best_score:.5f}")
         if wait >= tc["early_stop_patience"]:
             print(f"early stop at epoch {epoch}")
             break
@@ -100,6 +162,8 @@ def train(cfg):
     mlp.load_state_dict(best_state)
     return NormalizedActuatorNet(mlp.cpu(), stats).eval(), stats
 
+
+# ---------- 評価・書き出し ----------
 
 def one_step_eval(model, files, cfg):
     sr, ml = cfg["data"]["sample_rate_hz"], cfg["eval"]["max_lag_steps"]
@@ -113,19 +177,9 @@ def one_step_eval(model, files, cfg):
 def rollout_eval(model, files, cfg):
     """予測値を履歴に戻して回す。シミュレーション内での誤差の累積を確認する。"""
     sr, ml = cfg["data"]["sample_rate_hz"], cfg["eval"]["max_lag_steps"]
-    offs = history_indices(cfg)
-    steps = int(cfg["eval"]["rollout_seconds"] * sr)
     for f in files:
         cmd, vel = load_log(f, cfg)
-        start = offs[-1]
-        end = min(len(cmd) - 1, start + steps)
-        sim_vel = vel.copy()  # 最初の履歴だけ実測値を使う
-        for t in range(start, end):
-            idx = t - offs
-            x = np.concatenate([cmd[idx], sim_vel[idx]])[None, :]
-            with torch.no_grad():
-                sim_vel[t + 1] = model(torch.tensor(x, dtype=torch.float32)).item()
-        p, y = sim_vel[start + 1:end + 1], vel[start + 1:end + 1]
+        p, y = rollout_predict(model, cmd, vel, cfg)
         print(f"[rollout]  {os.path.basename(f)}: {error_metrics(p, y, sr, ml)}")
 
 
@@ -154,6 +208,7 @@ def main():
         cfg = yaml.safe_load(fp)
 
     model, stats = train(cfg)
+    
     one_step_eval(model, cfg["data"]["val_files"], cfg)
     rollout_eval(model, cfg["data"]["val_files"], cfg)
     export(model, stats, cfg)
